@@ -1,5 +1,8 @@
 #include "pico/stdlib.h"
 #include "hardware/pwm.h"
+#include "hardware/dma.h"
+#include "hardware/irq.h"
+#include "hardware/clocks.h"
 #include "math.h"
 #include "LittleFS.h"
 #include "Bounce2.h"
@@ -13,7 +16,7 @@ GyverOLED<SSD1306_128x64, OLED_BUFFER> oled;
 // #define LONG_PRESS_DURATION 3000
 
 // Version
-#define VER "1.2.1"
+#define VER "1.2.2"
 const byte LOGLEVEL = 1;
 
 // Definition der IO's
@@ -708,56 +711,124 @@ float getSoftStartDuty() {
   return startDuty + (duty - startDuty) * (float)elapsed / (float)SOFT_START_US;
 }
 
-// Tonerzeugung
-void playSound(float freqVal){
-  // 4140 = 500hz; 2070 = 1khz; 1035 = 2khz; 
- 
-  float pwm_val = setFrequency(freqVal);
+// ---------- PWM-Audio-Generator (DMA + PolyBLEP) ----------
+const uint16_t AUDIO_WRAP = 1023;          // 10 Bit
+const int AUDIO_N = 256;                   // Samples pro Puffer (ca. 2 ms)
 
-  // AUSGANG ALS PWM AUSGANG DEFINIEREN, weil er vorher Input sein muss wegen dem Knacks
-  // Initialisiere die GPIO-Pin-Funktion für PWM Wave-Output
+volatile uint32_t phaseInc   = 0;
+volatile uint32_t pulseWidth = 0x80000000u;  // 50 %
+#define OUT_SQUARE   0
+#define OUT_TRIANGLE 1
+#define OUT_SAW      2
+volatile uint8_t  outWaveform = OUT_TRIANGLE; // hier die Wellenform wählen
+volatile int32_t  gateTarget = 0;    // 0 = aus, 512 = an
 
-  // Setze die PWM-Periode
-  
-  uint slice_num_wave = pwm_gpio_to_slice_num(wave_outputPin);
-  
-  if (runSound){
-    dataSaved = false;
-    // Pin ist wieder PWM Ausgang
-    gpio_set_function(wave_outputPin, GPIO_FUNC_PWM);
+// Ausrichtung auf 1024 Byte, damit die DMA im Ring lesen kann
+static uint32_t audioBuf[2][AUDIO_N] __attribute__((aligned(1024)));
+int dmaCh[2];
+uint audioSlice, shift;
+float sampleRate;
 
-    // Setze den PWM-Teilungsverhältnis
-    pwm_set_clkdiv(slice_num_wave, 64.f);
-    pwm_set_wrap(slice_num_wave, pwm_val);
-    // Starte den PWM-Output
-    // pwm_set_enabled(slice_num_wave, true);
+// glättet einen Sprung bei Phase 0, Ergebnis -256..256
+static __force_inline int32_t polyBlep(uint32_t t, uint32_t inc) {
+  uint32_t d = inc >> 8;
+  if (d == 0) return 0;
+  if (t < inc) {                     // kurz nach dem Sprung
+    int32_t r = 256 - min((int32_t)(t / d), (int32_t)256);
+    return -((r * r) >> 8);
+  }
+  if (t > 0u - inc) {                // kurz vor dem Sprung
+    int32_t r = 256 - min((int32_t)((0u - t) / d), (int32_t)256);
+    return (r * r) >> 8;
+  }
+  return 0;
+}
 
-    
+void __not_in_flash_func(fillBuffer)(uint32_t *out) {
+  static uint32_t phase = 0;
+  static int32_t gain = 0;
+  uint32_t inc = phaseInc, pw = pulseWidth;
+  uint8_t w = outWaveform;
 
-    if(freqVal == -100) {
-      // Ton Stop
-      muteSound(true);
-      pwm_set_chan_level(slice_num_wave, pwm_gpio_to_channel(wave_outputPin), 0);
-      pinMode(wave_outputPin, INPUT);
-      toneActive = false;          // Rücksetzen, damit beim nächsten Tonstart die Rampe wieder beginnt
-      
-    }else{
-      // Ton Start
-      pwm_set_enabled(slice_num_wave, true);
-      // mit soft-start
-      //pwm_set_chan_level(slice_num_wave, pwm_gpio_to_channel(wave_outputPin), pwm_val * (getSoftStartDuty() / 100)); // mit Soft-start
-      // ohne soft-start
-      pwm_set_chan_level(slice_num_wave, pwm_gpio_to_channel(wave_outputPin), pwm_val * (duty / 100.0f));
-      muteSound(false);
+  for (int i = 0; i < AUDIO_N; i++) {
+    phase += inc;
+    int32_t p = phase >> 22;         // 0..1023
+    int32_t s;
+
+    if (w == 0) {
+      s = (phase < pw) ? 511 : -512;
+      s += 2 * polyBlep(phase, inc);
+      s -= 2 * polyBlep(phase - pw, inc);
+    } else if (w == 1) {
+      s = (p < 512) ? p * 2 - 512 : 1535 - p * 2;
+    } else {
+      s = p - 512 - 2 * polyBlep(phase, inc);
     }
-  }else{
-    // Ton Stop
-    muteSound(true);
-    pwm_set_chan_level(slice_num_wave, pwm_gpio_to_channel(wave_outputPin), 0);
-    pinMode(wave_outputPin, INPUT);
-    toneActive = false; // Rücksetzen, damit beim nächsten Tonstart die Rampe wieder beginnt
+    s = constrain(s, -512, 511);
+
+    if (gain < gateTarget)      gain++;
+    else if (gain > gateTarget) gain--;
+
+    out[i] = (uint32_t)(512 + ((s * gain) >> 9)) << shift;
   }
 }
+
+void __not_in_flash_func(onDma)() {
+  for (int i = 0; i < 2; i++) {
+    if (dma_channel_get_irq1_status(dmaCh[i])) {
+      dma_channel_acknowledge_irq1(dmaCh[i]);
+      fillBuffer(audioBuf[i]);
+    }
+  }
+}
+
+void initAudio() {
+  gpio_set_function(wave_outputPin, GPIO_FUNC_PWM);
+  audioSlice = pwm_gpio_to_slice_num(wave_outputPin);
+  shift = pwm_gpio_to_channel(wave_outputPin) ? 16 : 0;
+  sampleRate = (float)clock_get_hz(clk_sys) / (AUDIO_WRAP + 1);
+
+  pwm_set_clkdiv(audioSlice, 1.0f);
+  pwm_set_wrap(audioSlice, AUDIO_WRAP);
+
+  fillBuffer(audioBuf[0]);
+  fillBuffer(audioBuf[1]);
+
+  dmaCh[0] = dma_claim_unused_channel(true);
+  dmaCh[1] = dma_claim_unused_channel(true);
+
+  for (int i = 0; i < 2; i++) {
+    dma_channel_config c = dma_channel_get_default_config(dmaCh[i]);
+    channel_config_set_transfer_data_size(&c, DMA_SIZE_32);
+    channel_config_set_read_increment(&c, true);
+    channel_config_set_write_increment(&c, false);
+    channel_config_set_ring(&c, false, 10);          // 2^10 = 1024 Byte
+    channel_config_set_dreq(&c, pwm_get_dreq(audioSlice));
+    channel_config_set_chain_to(&c, dmaCh[1 - i]);
+    dma_channel_configure(dmaCh[i], &c, &pwm_hw->slice[audioSlice].cc, audioBuf[i], AUDIO_N, false);
+    dma_channel_set_irq1_enabled(dmaCh[i], true);
+  }
+
+  irq_add_shared_handler(DMA_IRQ_1, onDma, PICO_SHARED_IRQ_HANDLER_DEFAULT_ORDER_PRIORITY);
+  irq_set_enabled(DMA_IRQ_1, true);
+  pwm_set_enabled(audioSlice, true);
+  dma_channel_start(dmaCh[0]);
+}
+
+// Tonerzeugung
+void playSound(float freqVal){
+  if (runSound) dataSaved = false;
+
+  if (runSound && freqVal != -100) {
+    float f = constrain(freqVal, minValMod, maxValMod);
+    phaseInc   = (uint32_t)(f / sampleRate * 4294967296.0f);
+    pulseWidth = (uint32_t)(constrain(duty / 100.0f, 0.01f, 0.99f) * 4294967296.0f);
+    gateTarget = 512;
+  } else {
+    gateTarget = 0;                           // weich ausblenden
+  }
+}
+
 
 
 
@@ -2328,7 +2399,7 @@ void setup() {
   previousMillisEnv  = millis();
 
   // wave-output defaultmäßig as input, da Hochohmig schalten wegen dem knacks
-  pinMode(wave_outputPin, INPUT);
+  initAudio();
   
   // LED
   uint slice_num_led_green = pwm_gpio_to_slice_num(LEDLfo2);
