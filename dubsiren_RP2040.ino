@@ -25,7 +25,6 @@ const int lfoFreqPotPin = A1;  // Potentiometer für die Frequenz des LFO
 const int lfoAmpPotPin = A2;   // Potentiometer für die Amplitude des LFO
 
 const int wave_outputPin = 5; // Pin, an dem der Rechteckton ausgegeben wird
-const int wave_mutePin = 22; // Pin zum Muten des Ausgangssignals
 
 const int shiftPin1 = 6;  // shift-Button : Envelope / Bank Select (during hold)
 const int shiftPin2 = 7;  // SAVE Button
@@ -120,6 +119,7 @@ float lfo2ValueActual = 1;
 enum eLfoWaveform { SQUARE, TRIANGLE, SAWTOOTH };
 eLfoWaveform lfo1Waveform = TRIANGLE;  //
 eLfoWaveform lfo2Waveform = SQUARE;  //
+volatile uint8_t outWaveform = SQUARE; // Oszillator: SQUARE, TRIANGLE, SAWTOOTH
 
 bool dataSaved = false;
 
@@ -147,7 +147,7 @@ volatile float liveLfo1Phase = 0;  // Phase von LFO1 seit dem Tonstart, in Perio
 volatile float liveModFreq = 0;    // aktuelle Tonfrequenz in Hz (-100 = Ton aus)
 
 // shiftToggle-taste
-bool lfoToggleState = 0;
+byte lfoToggleState = 0;   // 0 = LFO1, 1 = LFO2, 2 = Oszillator
 
 // shiftState: Byte, in dem eine Kombination aus Shift1 und Shift2 gespeichert wird, 
 // coreübergreifend
@@ -193,12 +193,6 @@ int valPotiPitchBak = 0;
 int valPotiFreqLFOBak = 0;
 int valPotiAmpLFOBak = 0;
 
-// Soft-Start gegen Knacken beim Tonbeginn
-const float SOFT_START_DUTY = 2.0;            // Start-Duty in %
-const unsigned long SOFT_START_US = 5000;    // Dauer der Rampe in µs (xx ms)
-bool toneActive = false;                      // läuft der Ton gerade?
-unsigned long toneStartMicros = 0;
-
 //  Flags zum ein/Ausschalten von diversen Optionen
 
 byte optionFlags = 0b0000000;  // binär x,x,x,x,x,x,x,Retrigger LFO2
@@ -230,6 +224,14 @@ volatile bool displayDirty = true;               // true = beim Start einmal zei
 
 volatile unsigned long displaySettleTime = 0;    // Zeitpunkt für den "Nachlauf"-Refresh
 
+// Kurze Vollbild-Anzeige nach einer Wellenformwahl
+const unsigned long WAVE_OVERLAY_MS = 1500;
+volatile bool waveOverlayActive = false;
+volatile bool waveOverlayDirty  = false;
+volatile unsigned long waveOverlayStart = 0;
+volatile byte waveOverlaySource = 0;   // 0 = LFO1, 1 = LFO2, 2 = Oszillator
+volatile byte waveOverlayWave   = 0;   // SQUARE, TRIANGLE, SAWTOOTH
+
 
 volatile unsigned long lastPotMoveTime = 0;   // Zeitpunkt der letzten Potibewegung (für den Zoom)
 
@@ -259,6 +261,8 @@ volatile byte savedFireNumber = 0;
 
 // Prototypen von Funktionen, falls der Kompiler keine Prototyp erzeugt
 void drawOLEDWaveform();
+void drawWaveOverlay();
+void drawBottomBar();
 void drawLfoPreview(int left, int right, int top, int bottom, bool withEnv);
 void drawFreqBar(int xLeft, int xRight, int yTop, int yBottom);
 void drawBankSelectScreen();
@@ -279,6 +283,7 @@ void setDefaultDataSet(){
   envelopeAmplitude = 0;
   lfo1Waveform      = TRIANGLE;
   lfo2Waveform      = SQUARE;
+  outWaveform       = SQUARE;
   duty = 50;
 }
 
@@ -300,6 +305,7 @@ String values2JSON(){
   dataSet["waveform"]  = lfo1Waveform;
   dataSet["waveform2"]  = lfo2Waveform;
   dataSet["dutyCycle"]  = duty;
+  dataSet["oscWave"]  = (int)outWaveform;
   dataSet["optionFlags"]  = optionFlags;
 
   // Erstelle einen JSON-String
@@ -335,6 +341,7 @@ void JSON2values(String jsonString) {
   lfo1Waveform = dataSet["waveform"];
   lfo2Waveform = dataSet["waveform2"];
   duty = dataSet["dutyCycle"];
+  outWaveform = dataSet["oscWave"] | 0;   // alte Presets: Rechteck
   optionFlags = dataSet["optionFlags"];
 }
 
@@ -681,46 +688,12 @@ float mapFloat(float x, float in_min, float in_max, float out_min, float out_max
   return (x - in_min) * (out_max - out_min) / (in_max - in_min) + out_min;
 }
 
-float setFrequency(float freq){
-  if(freq < minValMod){freq = minValMod;}
-  if(freq > maxValMod){freq = maxValMod;}
-  //return(5140 / (freq/1000));
-  return(2070 / (freq/1000));
-  //return(1035 / (freq/1000));
-}
-
-void muteSound(bool mute){
-  digitalWrite(wave_mutePin, !mute);
-}
-
-// Hilfsfunktion für Rampe beim Tonstart, um Knacksen zu vermeiden
-// nur testweise
-float getSoftStartDuty() {
-  if (!toneActive) {              // erster Aufruf nach einer Pause = Tonbeginn
-    toneActive = true;
-    toneStartMicros = micros();
-  }
-
-  unsigned long elapsed = micros() - toneStartMicros;
-  if (elapsed >= SOFT_START_US) return duty;      // Rampe fertig: Zielwert
-
-  // Ist der gespeicherte Duty kleiner als der Startwert, nimm den kleineren
-  float startDuty = (duty < SOFT_START_DUTY) ? duty : SOFT_START_DUTY;
-
-  // Lineare Rampe von startDuty bis duty
-  return startDuty + (duty - startDuty) * (float)elapsed / (float)SOFT_START_US;
-}
-
 // ---------- PWM-Audio-Generator (DMA + PolyBLEP) ----------
 const uint16_t AUDIO_WRAP = 1023;          // 10 Bit
 const int AUDIO_N = 256;                   // Samples pro Puffer (ca. 2 ms)
 
 volatile uint32_t phaseInc   = 0;
 volatile uint32_t pulseWidth = 0x80000000u;  // 50 %
-#define OUT_SQUARE   0
-#define OUT_TRIANGLE 1
-#define OUT_SAW      2
-volatile uint8_t  outWaveform = OUT_TRIANGLE; // hier die Wellenform wählen
 volatile int32_t  gateTarget = 0;    // 0 = aus, 512 = an
 
 // Ausrichtung auf 1024 Byte, damit die DMA im Ring lesen kann
@@ -998,6 +971,21 @@ void enumWaveForm(){
   lfo1WaveformChanged = true;
 }
 
+// Stufe des selectLFO-Tasters -> modSelect (2 ist die Hüllkurve)
+byte selectedModSelect(){
+  return (lfoToggleState == 2) ? 3 : lfoToggleState;
+}
+
+void showWaveOverlay(){
+  // im Shift-Modus wird LFO1 verstellt, außer in der Oszillator-Stufe
+  if (modSelect == 2 && lfoToggleState == 2) return;
+  waveOverlaySource = (modSelect == 3) ? 2 : (modSelect == 1) ? 1 : 0;
+  waveOverlayWave   = valLfoWaveformSwitch;
+  waveOverlayStart  = millis();
+  waveOverlayDirty  = true;
+  waveOverlayActive = true;
+}
+
 void updateFireKeys(){
   // steigende Flanke (Taster gedrückt)
   if (fire1.fell()){
@@ -1103,8 +1091,8 @@ void updateKeys(){
   // LFO1 oder LFO2 wählen  
   if (selectLFO.rose()) {
     if (!selectLFOoptionFlagsActive && !dataSaved){
-      lfoToggleState = !lfoToggleState;
-      modSelect = lfoToggleState; // Modulationsquelle ist 0 oder 1, weil LFO-Selektor gedrückt wurde
+      lfoToggleState = (lfoToggleState + 1) % 3;
+      modSelect = selectedModSelect();
       setWaveFormSwitch();
       setChangeState(0,0,0,0);
       selectLFOoptionFlagsActive = false;     // für den nächsten Druck zurücksetzen
@@ -1120,7 +1108,7 @@ void updateKeys(){
       if (!shift1BankSelectActive && !dataSaved) {
 
           if (modSelect == 2) {
-              modSelect = lfoToggleState;
+              modSelect = selectedModSelect();
           } else {
               modSelect = 2;
               // lfoToggleState = 0;
@@ -1135,6 +1123,7 @@ void updateKeys(){
   if (selectWaveForm.rose()) {
       setChangeState(0,0,0,0);
       enumWaveForm();
+      showWaveOverlay();
   }
 
   selectedFireLedState = 0;
@@ -1335,6 +1324,10 @@ void updateLEDs(){
     }else{
       pwm_set_chan_level(slice_num_led_green, pwm_gpio_to_channel(LEDLfo2),lfovalue_finalLFO1 * pwm_led);
     }
+  }else if(lfoToggleState == 2){
+    // Oszillator-Stufe: beide Farben dauerhaft an
+    pwm_set_chan_level(slice_num_led_green, pwm_gpio_to_channel(LEDLfo2), pwm_led);
+    pwm_set_chan_level(slice_num_led_red, pwm_gpio_to_channel(LEDLfo1), pwm_led);
   }else{
     pwm_set_chan_level(slice_num_led_green, pwm_gpio_to_channel(LEDLfo2), 0);
     pwm_set_chan_level(slice_num_led_red, pwm_gpio_to_channel(LEDLfo1),lfovalue_finalLFO2 * pwm_led);
@@ -1375,6 +1368,9 @@ void setWaveFormSwitch(){
     break;
   case 1:
     valLfoWaveformSwitch = lfo2Waveform;
+    break;
+  case 2:
+    valLfoWaveformSwitch = outWaveform;
     break;
   }
 }
@@ -1473,7 +1469,7 @@ void readSerial(){
        deleteSettings(extractArgument(receiveStr));
     }
 
-    if(receiveStr.substring(0, 4) == "load"){
+    if(receiveStr.startsWith("load(")){
       // Beispiel: load({"pitch":1000,"lfoFreq":10,"lfoAmount":50,"lfo2Freq":5,"lfo2Amount":50,"envTime":2,"envAmount":0,"waveform":0,"waveform2":0,"dutyCycle":50}) 
       
       String cmd = extractArgument(receiveStr);
@@ -1676,6 +1672,23 @@ void updateDisplay() {
   }
 
   // --------------------------------------------------
+  // Wellenform-Einblendung (1 Sekunde), Shift-Bildschirme haben Vorrang
+  // --------------------------------------------------
+
+  if (waveOverlayActive) {
+    bool shiftScreen = (stableShift >= 1 && stableShift <= 4);
+    if (!shiftScreen && millis() - waveOverlayStart < WAVE_OVERLAY_MS) {
+      if (waveOverlayDirty && millis() - waveOverlayStart >= 20) {
+        waveOverlayDirty = false;
+        drawWaveOverlay();
+      }
+      return;
+    }
+    waveOverlayActive = false;
+    displayDirty = true;                       // normale Anzeige wiederherstellen
+  }
+
+  // --------------------------------------------------
   // Sonderbildschirme: Bank Select, Save, Reset
   // --------------------------------------------------
 
@@ -1790,20 +1803,75 @@ void drawWaveIcon(int x, int y, int w, int h, eLfoWaveform wf, bool inverted) {
 }
 
 // Kleines Rechtecksymbol (2 Perioden) mit der Pulsbreite dutyPercent
-void drawDutyIcon(int x, int y, int w, int h, float dutyPercent) {
+void drawDutyIcon(int x, int y, int w, int h, float dutyPercent, bool inverted) {
   const float periods = 2.0;
   float perW = (float)w / periods;
   int prevY = 0;
+
+  const byte ink = inverted ? OLED_CLEAR : OLED_FILL;      // Farbe der Kurve
+
+  if (inverted) {
+    int yBot = (y + h < 63) ? y + h : 63;                  // nicht über den unteren Displayrand hinaus
+    oled.rect(x - 2, y - 1, x + w + 1, yBot, OLED_FILL);   // weißer Hintergrund mit Rand
+  }
 
   for (int px = 0; px < w; px++) {
     float phase = fmodf(px / perW, 1.0);
     int py = (phase < dutyPercent / 100.0) ? y : y + h - 1;     // high = oben
 
-    if (px > 0) oled.line(x + px - 1, prevY, x + px, py);
-    else        oled.dot(x + px, py);
+    if (px > 0) oled.line(x + px - 1, prevY, x + px, py, ink);
+    else        oled.line(x + px, py, x + px, py, ink);
 
     prevY = py;
   }
+}
+
+void drawBottomBar() {
+  // Unten: Wellenform-Symbole mit Amplitude, links LFO1, Mitte LFO2, rechts Oszillator
+  oled.setCursor(0, 7);
+  //oled.invertText(modSelect == 0);        // aktuell mit den Potis bearbeiteter LFO: Label invertiert
+  oled.print("1");
+  oled.invertText(false);
+  //drawWaveIcon(9, 56, 24, 8, lfo1Waveform);
+  drawWaveIcon(9,  56, 24, 7, lfo1Waveform, modSelect == 0);
+  //oled.setCursor(36, 7);
+  //oled.print((int)lfo1Amplitude);
+  
+
+  // Mitte: LFO2
+  oled.setCursor(47, 7);
+  oled.print("2");
+  drawWaveIcon(56, 56, 24, 7, lfo2Waveform, modSelect == 1);
+
+  // Rechts: Oszillator
+  oled.setCursor(93, 7);
+  oled.print("O");
+  if (outWaveform == SQUARE) {
+    drawDutyIcon(102, 56, 24, 7, duty, modSelect == 3);      // Rechteck mit aktuellem Duty-Cycle
+  } else {
+    drawWaveIcon(102, 56, 24, 7, (eLfoWaveform)outWaveform, modSelect == 3);
+  }
+}
+
+// Vollbild: Überschrift, große Wellenform
+void drawWaveOverlay() {
+  const char* titles[] = { "LFO1", "LFO2", "Oscillator" };
+  byte src = waveOverlaySource;
+  byte wf  = waveOverlayWave;
+
+  oled.clear();
+
+  oled.setScale(2);                                    // 12 Pixel pro Zeichen
+  oled.setCursor((128 - (int)strlen(titles[src]) * 12) / 2, 0);
+  oled.print(titles[src]);
+  oled.setScale(1);
+
+  if (src == 2 && wf == SQUARE) drawDutyIcon(14, 22, 100, 28, duty, false);
+  else                          drawWaveIcon(14, 22, 100, 28, (eLfoWaveform)wf, false);
+
+  drawBottomBar();                       // unten wie im Hauptbildschirm
+
+  oled.update();
 }
 
 // LFO-Vorschau, normal (withEnv = false) oder mit angewandter Hüllkurve (withEnv = true)
@@ -2327,10 +2395,14 @@ void drawOLEDWaveform(){
   // Kopfzeile
   // ------------------------------------------------------------
 
-  drawDutyIcon(102, 0, 24, 5, duty); // x,y,w,h,duty Icon oben rechts in der Ecke
   oled.setScale(1);              // danach wieder normale Schriftgröße
 
   drawFreqBar(0, 35, 0, 5);            // Balken links, Marker reicht von y=1 bis y=7
+
+  // Basisfrequenz oben rechts
+  char hzBuf[10];
+  snprintf(hzBuf, sizeof(hzBuf), "%dHz", (int)(baseFrequency + 0.5f));
+  printRight(0, hzBuf);
 
   if (modSelect == 2) {
     // drawEnvelopeGraph(graphLeft, graphRight, 20, graphBottom);   // oben Platz für die Textzeile lassen
@@ -2363,25 +2435,7 @@ void drawOLEDWaveform(){
   // ------------------------------------------------------------
   // float currentCombinedValue = lfo1ValueActual * lfo2ValueActual;
 
-  // Unten: Wellenform-Symbole mit Amplitude, links LFO1, rechts LFO2
-  oled.setCursor(0, 7);
-  //oled.invertText(modSelect == 0);        // aktuell mit den Potis bearbeiteter LFO: Label invertiert
-  oled.print("1");
-  oled.invertText(false);
-  //drawWaveIcon(9, 56, 24, 8, lfo1Waveform);
-  drawWaveIcon(9,  56, 24, 7, lfo1Waveform, modSelect == 0);
-  //oled.setCursor(36, 7);
-  //oled.print((int)lfo1Amplitude);
-  
-
-  oled.setCursor(93, 7);
-  //oled.invertText(modSelect == 1);
-  oled.print("2");
-  oled.invertText(false);
-  //drawWaveIcon(102, 56, 24, 8, lfo2Waveform);
-  drawWaveIcon(102, 56, 24, 7, lfo2Waveform, modSelect == 1);
-  //oled.setCursor(102, 7);
-  //oled.printnt)lfo2Amplitude);
+  drawBottomBar();
 
   oled.update();
 }
@@ -2428,8 +2482,6 @@ void setup() {
   // Normale IO's
   pinMode(LED_BUILTIN, OUTPUT);
 
-  pinMode(wave_mutePin, OUTPUT);
-  digitalWrite(wave_mutePin,1);
 
   pinMode(LEDShift1, OUTPUT);
   pinMode(LEDSave, OUTPUT);
@@ -2603,7 +2655,7 @@ void loop() {
     }
   }  else if(modSelect == 2) {
     ///////////////////////////// Envelope für Speed LFO 1 und 2 ///////////////////////////
-    if(lfo1WaveformChanged){
+    if(lfo1WaveformChanged && lfoToggleState != 2){
       
       switch (valLfoWaveformSwitch) {
         case 0:
@@ -2618,9 +2670,10 @@ void loop() {
       }
     }
     
-    // Pitch-Poti = Duty-Cycle 
+    // Tune-Poti = Tonhöhe, wie im normalen Modus
     if(potiPitchChanged){
-      duty = map(valPotiPitch, 4, 1023, 5, 50 );
+      int freqLin = map(valPotiPitch, 4, 1023, minVal, maxVal );
+      baseFrequency = linearToLogarithmic(freqLin, minVal, maxVal);
       valPotiPitchBak = valPotiPitch;
     }
     // LFO-Frequenz-Poti = Geschwindigkeit Envelope
@@ -2632,6 +2685,23 @@ void loop() {
     if(potiAmpLFOChanged){
       envelopeAmplitude = map(valPotiAmpLFO, 5, 1023, -100, 100);
       valPotiAmpLFOBak = valPotiAmpLFO;
+    }
+  }
+  ///////////////////////////// Oszillator ///////////////////////////
+  if(modSelect == 3){
+    if(lfo1WaveformChanged && outWaveform != valLfoWaveformSwitch){
+      outWaveform = valLfoWaveformSwitch;
+      requestDisplayUpdate();
+    }
+    if(potiPitchChanged){
+      int freqLin = map(valPotiPitch, 4, 1023, minVal, maxVal );
+      baseFrequency = linearToLogarithmic(freqLin, minVal, maxVal);
+      valPotiPitchBak = valPotiPitch;
+    }
+    // Speed-Poti = Duty-Cycle, nur beim Rechteck
+    if(potiFreqLFOChanged){
+      if(outWaveform == SQUARE) duty = map(valPotiFreqLFO, 5, 1023, 5, 50);
+      valPotiFreqLFOBak = valPotiFreqLFO;   // merken, damit später nichts springt
     }
   }
   // beide Shift-Tasten zugleich gedrückt, Reset LFO2 Werte
