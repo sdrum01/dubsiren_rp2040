@@ -20,9 +20,18 @@ GyverOLED<SSD1306_128x64, OLED_BUFFER> oled;
 const byte LOGLEVEL = 1;
 
 // Definition der IO's
-const int freqPotPin = A0;
-const int lfoFreqPotPin = A1;  // Potentiometer für die Frequenz des LFO
-const int lfoAmpPotPin = A2;   // Potentiometer für die Amplitude des LFO
+// 74HC4051: Ausgang an ADC0, Adresse an GPIO2..4
+const int muxAdcPin = A0;
+const int muxPinA = 2;
+const int muxPinB = 3;
+const int muxPinC = 4;
+// Kanäle am MUX (X0..X7)
+const int freqPotPin       = 0;  // Tune
+const int lfoFreqPotPin    = 1;  // LFO Frequenz
+const int lfoAmpPotPin     = 2;  // LFO Amount
+const int echoTimePotPin   = 5;  // Poti 6: Delaytime
+const int echoFbPotPin     = 6;  // Poti 7: Feedback
+const int echoLevelPotPin  = 7;  // Poti 8: Echo-Anteil
 
 const int wave_outputPin = 5; // Pin, an dem der Rechteckton ausgegeben wird
 
@@ -47,9 +56,6 @@ const int LEDFire2 = 11;
 const int LEDFire3 = 12;
 const int LEDFire4 = 13;
 
-const int LEDWaveSquare = 2;
-const int LEDWaveTri = 3;
-const int LEDWaveSaw = 4;
 
 
 // Variablen/Konstanten for display
@@ -702,6 +708,53 @@ int dmaCh[2];
 uint audioSlice, shift;
 float sampleRate;
 
+// ---------- Echo (Testwerte fest eingestellt) ----------
+const uint32_t ECHO_RATE     = 18000;   // Ziel-Abtastrate des Echos in Hz
+const uint32_t ECHO_MIN_MS   = 30;      // Poti links
+const uint32_t ECHO_MAX_MS   = 1300;    // Poti rechts (Puffer reicht bis ca. 3500)
+volatile int32_t echoFeedback = 0;      // 0..282 (256 = 100 %)
+volatile int32_t echoLevel    = 0;      // 0..256 (256 = 100 %)
+
+const int32_t  ECHO_FILTER   = 64;     // Bandpass: 0 = aus, 256 = stark
+const int32_t  ECHO_GLIDE_SHORTER = 1024;  // max. Tempo beim Verkürzen (256 = 1 Sample pro Sample)
+const int32_t  ECHO_GLIDE_LONGER  = 192;   // beim Verlängern, unter 256 bleiben (sonst rückwärts)
+const uint32_t ECHO_SIZE = 65536;       // Samples = 128 KB RAM, Zweierpotenz!
+static int16_t echoBuf[ECHO_SIZE];
+int32_t  echoDiv   = 7;                 // jedes wievielte Sample, wird in initAudio berechnet
+volatile uint32_t echoDelay = 2;        // Ziel-Delaytime in Echo-Samples
+
+// bekommt das trockene Sample (-512..511), liefert das Echo dazu
+static __force_inline int32_t echoProcess(int32_t dry) {
+  static uint32_t wp = 0;
+  static int32_t acc = 0, cnt = 0, lp = 0, hp = 0, bp = 0;
+
+  acc += dry;
+  if (++cnt >= echoDiv) {               // neues Echo-Sample
+    int32_t in = (acc * 16) / cnt;      // Mittelwert, 4 Bit mehr für saubere Ausklänge
+    static int32_t cur = 0;             // aktuelle Delaytime * 256
+    int32_t target = echoDelay << 8;
+    if (cur == 0) cur = target;
+    cur += constrain((target - cur) >> 10, -ECHO_GLIDE_SHORTER, ECHO_GLIDE_LONGER);  // -> Pitch-Effekt
+
+    uint32_t r = wp - (cur >> 8);
+    int32_t a = echoBuf[r & (ECHO_SIZE - 1)];
+    int32_t b = echoBuf[(r - 1) & (ECHO_SIZE - 1)];
+    int32_t e = a + (((b - a) * (cur & 255)) >> 8);      // zwischen zwei Samples
+    // Bandpass, wirkt bei jeder Wiederholung erneut
+    const int32_t lpK = 256 - ((156 * ECHO_FILTER) >> 8);   // Tiefpass: Höhen weg
+    const int32_t hpK = 2 + ((30 * ECHO_FILTER) >> 8);      // Hochpass: Bässe weg
+    lp += ((e - lp) * lpK) >> 8;
+    hp += (lp - (hp >> 8)) * hpK;       // mit 8 Bit mehr Genauigkeit
+    bp = lp - (hp >> 8);
+    int32_t v = in + ((bp * echoFeedback) >> 8);
+    echoBuf[wp & (ECHO_SIZE - 1)] = constrain(v, -8192, 8191);
+    wp++;
+    acc = 0;
+    cnt = 0;
+  }
+  return ((bp >> 4) * echoLevel) >> 8;
+}
+
 // glättet einen Sprung bei Phase 0, Ergebnis -256..256
 static __force_inline int32_t polyBlep(uint32_t t, uint32_t inc) {
   uint32_t d = inc >> 8;
@@ -742,7 +795,19 @@ void __not_in_flash_func(fillBuffer)(uint32_t *out) {
     if (gain < gateTarget)      gain++;
     else if (gain > gateTarget) gain--;
 
-    out[i] = (uint32_t)(512 + ((s * gain) >> 9)) << shift;
+    int32_t dry = (s * gain) >> 9;
+    // halber Pegel für Direktton und Echo-Eingang: Reserve für die Wiederholungen
+    // int32_t mix = (dry >> 1) + echoProcess(dry >> 1);
+
+    const int32_t ECHO_INPUT = 128;   // Pegel ins Echo, 256 = voll, 128 = wie bisher
+    int32_t mix = (dry >> 1) + echoProcess((dry * ECHO_INPUT) >> 8);
+
+    // weiche Begrenzung: Spitzen über 3/4 Pegel nur noch zu einem Viertel durchlassen
+    if (mix > 384)       mix =  384 + ((mix - 384) >> 2);
+    else if (mix < -384) mix = -384 + ((mix + 384) >> 2);
+    mix = constrain(mix, -512, 511);
+
+    out[i] = (uint32_t)(512 + mix) << shift;
   }
 }
 
@@ -760,6 +825,7 @@ void initAudio() {
   audioSlice = pwm_gpio_to_slice_num(wave_outputPin);
   shift = pwm_gpio_to_channel(wave_outputPin) ? 16 : 0;
   sampleRate = (float)clock_get_hz(clk_sys) / (AUDIO_WRAP + 1);
+  echoDiv   = (int32_t)(sampleRate / ECHO_RATE + 0.5f);
 
   pwm_set_clkdiv(audioSlice, 1.0f);
   pwm_set_wrap(audioSlice, AUDIO_WRAP);
@@ -1221,9 +1287,41 @@ void updateKeys(){
 
 // Hilfsfunktion zum einlesen und glätten
 // Poti einlesen: Mittelwert aus 4 Messungen, Änderung erst ab 2 Schritten übernehmen
+// einen MUX-Kanal lesen
+int readMux(int ch) {
+  digitalWrite(muxPinA, ch & 1);
+  digitalWrite(muxPinB, ch & 2);
+  digitalWrite(muxPinC, ch & 4);
+  delayMicroseconds(10);                 // einschwingen lassen
+  return analogRead(muxAdcPin);
+}
+
+// Echo-Potis: stärker geglättet, damit die Delaytime nicht eiert
+int readEchoPot(int ch, int32_t &smooth, int &held) {
+  int32_t raw = readMux(ch) * 16;
+  if (smooth < 0) smooth = raw;          // erster Durchlauf
+  smooth += (raw - smooth) / 8;
+  int v = smooth / 16;
+  if (abs(v - held) >= 3) held = v;
+  return constrain(map(held, 6, 1017, 0, 1023), 0, 1023);
+}
+
+void updateEcho() {
+  static int32_t sTime = -1, sFb = -1, sLevel = -1;
+  static int hTime = 0, hFb = 0, hLevel = 0;
+
+  float t = readEchoPot(echoTimePotPin, sTime, hTime) / 1023.0f;
+  float ms = ECHO_MIN_MS + t * t * (ECHO_MAX_MS - ECHO_MIN_MS);   // links feiner
+  uint32_t d = (uint32_t)(ms * (sampleRate / echoDiv) / 1000.0f);
+  echoDelay = constrain(d, 2u, ECHO_SIZE - 2);
+
+  echoFeedback = map(readEchoPot(echoFbPotPin,    sFb,    hFb),    0, 1023, 0, 256);  
+  echoLevel    = map(readEchoPot(echoLevelPotPin, sLevel, hLevel), 0, 1023, 0, 256);
+}
+
 int readPotiFiltered(int pin, int &held) {
   int sum = 0;
-  for (int i = 0; i < 4; i++) sum += analogRead(pin);
+  for (int i = 0; i < 4; i++) sum += readMux(pin);
   int v = sum / 4;
   if (abs(v - held) >= 2) held = v;
   return held;
@@ -1240,10 +1338,11 @@ void updatePotis(){
   valPotiPitch   = readPotiFiltered(freqPotPin,    heldPitch);
   valPotiFreqLFO = readPotiFiltered(lfoFreqPotPin, heldFreq);
   valPotiAmpLFO  = readPotiFiltered(lfoAmpPotPin,  heldAmp);
+  updateEcho();
 
-  // valPotiPitch   = analogRead(freqPotPin);
-  // valPotiFreqLFO = analogRead(lfoFreqPotPin);
-  // valPotiAmpLFO  = analogRead(lfoAmpPotPin);
+  // valPotiPitch   = readMux(freqPotPin);
+  // valPotiFreqLFO = readMux(lfoFreqPotPin);
+  // valPotiAmpLFO  = readMux(lfoAmpPotPin);
 
 
   // --------------------------------------------------
@@ -1342,9 +1441,6 @@ void updateLEDs(){
   digitalWrite(LEDShift1,modSelect == 2);
   digitalWrite(LEDSave,shiftState == 2 && blinkState);
   
-  digitalWrite(LEDWaveSquare,valLfoWaveformSwitch == 0);
-  digitalWrite(LEDWaveTri,valLfoWaveformSwitch == 1);
-  digitalWrite(LEDWaveSaw,valLfoWaveformSwitch == 2);
 
   if(shiftState == 4){
     digitalWrite(LEDFire1,optionFlags & 0b00000001);
@@ -2454,6 +2550,9 @@ void setup() {
 
   // wave-output defaultmäßig as input, da Hochohmig schalten wegen dem knacks
   initAudio();
+  pinMode(muxPinA, OUTPUT);
+  pinMode(muxPinB, OUTPUT);
+  pinMode(muxPinC, OUTPUT);
   
   // LED
   uint slice_num_led_green = pwm_gpio_to_slice_num(LEDLfo2);
@@ -2491,9 +2590,6 @@ void setup() {
   pinMode(LEDFire3, OUTPUT);
   pinMode(LEDFire4, OUTPUT);
 
-  pinMode(LEDWaveSquare, OUTPUT);
-  pinMode(LEDWaveTri, OUTPUT);
-  pinMode(LEDWaveSaw, OUTPUT);
 
 
   pinMode(selectLFOPin, INPUT_PULLUP); 
@@ -2542,9 +2638,9 @@ void setup() {
   oledPotiFreqLFOBak = valPotiFreqLFO;
   oledPotiAmpLFOBak  = valPotiAmpLFO;
   /*
-  valPotiPitchBak   = analogRead(freqPotPin);
-  valPotiFreqLFOBak = analogRead(lfoFreqPotPin);
-  valPotiAmpLFOBak  = analogRead(lfoAmpPotPin);
+  valPotiPitchBak   = readMux(freqPotPin);
+  valPotiFreqLFOBak = readMux(lfoFreqPotPin);
+  valPotiAmpLFOBak  = readMux(lfoAmpPotPin);
   */
   
   
