@@ -16,7 +16,7 @@ GyverOLED<SSD1306_128x64, OLED_BUFFER> oled;
 // #define LONG_PRESS_DURATION 3000
 
 // Version
-#define VER "1.2.2"
+#define VER "1.2.3"
 const byte LOGLEVEL = 1;
 
 // Definition der IO's
@@ -29,6 +29,8 @@ const int muxPinC = 4;
 const int freqPotPin       = 0;  // Tune
 const int lfoFreqPotPin    = 1;  // LFO Frequenz
 const int lfoAmpPotPin     = 2;  // LFO Amount
+const int envTimePotPin    = 3;  // Poti 4: Dauer der Hüllkurve
+const int envAmpPotPin     = 4;  // Poti 5: Stärke der Hüllkurve
 const int echoTimePotPin   = 5;  // Poti 6: Delaytime
 const int echoFbPotPin     = 6;  // Poti 7: Feedback
 const int echoLevelPotPin  = 7;  // Poti 8: Echo-Anteil
@@ -240,6 +242,7 @@ volatile byte waveOverlayWave   = 0;   // SQUARE, TRIANGLE, SAWTOOTH
 
 
 volatile unsigned long lastPotMoveTime = 0;   // Zeitpunkt der letzten Potibewegung (für den Zoom)
+volatile bool envViewActive = false;   // Hüllkurven-Ansicht nach Bewegen von Poti 4/5
 
 bool lfo1WaveformChanged = false;
 
@@ -712,7 +715,7 @@ float sampleRate;
 const uint32_t ECHO_RATE     = 18000;   // Ziel-Abtastrate des Echos in Hz
 const uint32_t ECHO_MIN_MS   = 30;      // Poti links
 const uint32_t ECHO_MAX_MS   = 1300;    // Poti rechts (Puffer reicht bis ca. 3500)
-volatile int32_t echoFeedback = 0;      // 0..282 (256 = 100 %)
+volatile int32_t echoFeedback = 0;      // 0..256 (256 = 100 %)
 volatile int32_t echoLevel    = 0;      // 0..256 (256 = 100 %)
 
 const int32_t  ECHO_FILTER   = 64;     // Bandpass: 0 = aus, 256 = stark
@@ -1327,6 +1330,50 @@ int readPotiFiltered(int pin, int &held) {
   return held;
 }
 
+// Poti 4 und 5: Hüllkurve, in jedem Modus aktiv.
+// Werte aus dem Preset bleiben, bis am Poti gedreht wird.
+void updateEnvPots(){
+  static int heldTime = 0, heldAmount = 0;
+  static int lastTime = -1, lastAmount = -1;
+
+  int t = readPotiFiltered(envTimePotPin, heldTime);
+  int a = readPotiFiltered(envAmpPotPin,  heldAmount);
+
+  static unsigned long lastPrint = 0;
+  if (millis() - lastPrint > 250) {
+    lastPrint = millis();
+    Serial.printf("Poti4 roh=%d gefiltert=%d Dauer=%.2f\n",
+                  readMux(envTimePotPin), t, envelopeDuration);
+  }
+
+  if (lastTime < 0) {                    // erster Durchlauf: nur merken
+    lastTime = t;
+    lastAmount = a;
+    return;
+  }
+
+  bool changed = false;
+  if (abs(t - lastTime) > potiTolerance) {
+    envelopeDuration = constrain(mapFloat(t, 5, 1023, 1, 10), 1.0f, 10.0f);
+    lastTime = t;
+    changed = true;
+  }
+  if (abs(a - lastAmount) > potiTolerance) {
+    int amount = constrain(map(a, 5, 1023, -100, 100), -100, 100);
+    if (abs(amount) <= 3) amount = 0;    // kleine Raste in der Mitte
+    envelopeAmplitude = amount;
+    lastAmount = a;
+    changed = true;
+  }
+
+  if (changed) {
+    envViewActive = true;                // Hüllkurve anzeigen
+    requestDisplayUpdate();
+    displaySettleTime = millis() + OLED_SETTLE_DELAY;
+    lastPotMoveTime = millis();
+  }
+}
+
 void updatePotis(){
 
   // --------------------------------------------------
@@ -1338,6 +1385,7 @@ void updatePotis(){
   valPotiPitch   = readPotiFiltered(freqPotPin,    heldPitch);
   valPotiFreqLFO = readPotiFiltered(lfoFreqPotPin, heldFreq);
   valPotiAmpLFO  = readPotiFiltered(lfoAmpPotPin,  heldAmp);
+  updateEnvPots();
   updateEcho();
 
   // valPotiPitch   = readMux(freqPotPin);
@@ -1354,6 +1402,12 @@ void updatePotis(){
   if (abs(valPotiPitch   - oledPotiPitchBak)   > potiTolerance ||
       abs(valPotiFreqLFO - oledPotiFreqLFOBak) > potiTolerance ||
       abs(valPotiAmpLFO  - oledPotiAmpLFOBak)  > potiTolerance) {
+
+    // Poti 2 oder 3 bewegt: zurück zur LFO-Summe
+    if (abs(valPotiFreqLFO - oledPotiFreqLFOBak) > potiTolerance ||
+        abs(valPotiAmpLFO  - oledPotiAmpLFOBak)  > potiTolerance) {
+      envViewActive = false;
+    }
 
     requestDisplayUpdate();
     displaySettleTime = millis() + OLED_SETTLE_DELAY;
@@ -2500,7 +2554,7 @@ void drawOLEDWaveform(){
   snprintf(hzBuf, sizeof(hzBuf), "%dHz", (int)(baseFrequency + 0.5f));
   printRight(0, hzBuf);
 
-  if (modSelect == 2) {
+  if (modSelect == 2 || envViewActive) {
     // drawEnvelopeGraph(graphLeft, graphRight, 20, graphBottom);   // oben Platz für die Textzeile lassen
     drawLfoPreview(graphLeft, graphRight, 20, graphBottom, true);
     drawEnvelopeText();
@@ -2772,16 +2826,7 @@ void loop() {
       baseFrequency = linearToLogarithmic(freqLin, minVal, maxVal);
       valPotiPitchBak = valPotiPitch;
     }
-    // LFO-Frequenz-Poti = Geschwindigkeit Envelope
-    if(potiFreqLFOChanged){
-      envelopeDuration = mapFloat(valPotiFreqLFO, 5, 1023, 1, 10);
-      valPotiFreqLFOBak = valPotiFreqLFO;
-    }
-     // Amount-Poti = Amount Envelope auf LFO-Frequenz
-    if(potiAmpLFOChanged){
-      envelopeAmplitude = map(valPotiAmpLFO, 5, 1023, -100, 100);
-      valPotiAmpLFOBak = valPotiAmpLFO;
-    }
+    // Die Hüllkurve liegt jetzt fest auf Poti 4 und 5, siehe updateEnvPots()
   }
   ///////////////////////////// Oszillator ///////////////////////////
   if(modSelect == 3){
