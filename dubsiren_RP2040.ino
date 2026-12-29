@@ -1339,12 +1339,12 @@ void updateEnvPots(){
   int t = readPotiFiltered(envTimePotPin, heldTime);
   int a = readPotiFiltered(envAmpPotPin,  heldAmount);
 
-  static unsigned long lastPrint = 0;
-  if (millis() - lastPrint > 250) {
-    lastPrint = millis();
-    Serial.printf("Poti4 roh=%d gefiltert=%d Dauer=%.2f\n",
-                  readMux(envTimePotPin), t, envelopeDuration);
-  }
+  // static unsigned long lastPrint = 0;
+  // if (millis() - lastPrint > 250) {
+  //   lastPrint = millis();
+  //   Serial.printf("Poti4 roh=%d gefiltert=%d Dauer=%.2f\n",
+  //                 readMux(envTimePotPin), t, envelopeDuration);
+  // }
 
   if (lastTime < 0) {                    // erster Durchlauf: nur merken
     lastTime = t;
@@ -1387,6 +1387,12 @@ void updatePotis(){
   valPotiAmpLFO  = readPotiFiltered(lfoAmpPotPin,  heldAmp);
   updateEnvPots();
   updateEcho();
+
+  // static unsigned long lastPrint = 0;
+  // if (millis() - lastPrint > 250) {
+  //   lastPrint = millis();
+  //   Serial.printf("Poti1 roh=%d gefiltert=%d \n", readMux(freqPotPin), valPotiPitch);
+  // }
 
   // valPotiPitch   = readMux(freqPotPin);
   // valPotiFreqLFO = readMux(lfoFreqPotPin);
