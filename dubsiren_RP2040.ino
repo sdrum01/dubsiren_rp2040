@@ -2637,6 +2637,9 @@ void setup() {
   pwm_set_chan_level(slice_num_led_green, pwm_gpio_to_channel(LEDLfo2), 0);
   pwm_set_chan_level(slice_num_led_red, pwm_gpio_to_channel(LEDLfo1), 0);
 
+  // Spannungsregler auf 5V setzen, damit die PWM-Ausgänge nicht so rauscht
+  pinMode(23, OUTPUT);
+  digitalWrite(23, HIGH);
   
   // Normale IO's
   pinMode(LED_BUILTIN, OUTPUT);
